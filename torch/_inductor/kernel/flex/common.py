@@ -484,7 +484,8 @@ _IRNodeT = TypeVar("_IRNodeT", bound=IRNode)
 def contiguous_last_dim(x: _IRNodeT) -> _IRNodeT:
     """Ensure that a realized IR node has stride 1 in its last dimension.
 
-    Nodes that already have it keep their outer strides; others become contiguous.
+    A size-1 last dim needs no stride. Otherwise a node with another last stride
+    is copied to dense strides that keep its outer dims' order.
     """
     strides = x.maybe_get_stride()
     if (
@@ -492,9 +493,10 @@ def contiguous_last_dim(x: _IRNodeT) -> _IRNodeT:
         and strides[-1] != 1
         and not V.graph.sizevars.statically_known_equals(x.get_size()[-1], 1)
     ):
-        # require_stride_order ignores size-1 dims, so it would keep e.g. strides
-        # (2M, 1, 2) for size (B, 1, M); require exact contiguous strides instead.
-        return cast(_IRNodeT, ExternKernel.require_contiguous(x))
+        # Exact strides: require_stride_order ignores size-1 dims, so it would
+        # keep e.g. strides (2M, 1, 2) for size (B, 1, M).
+        dense_strides = infer_dense_strides(x.get_size(), strides)
+        return cast(_IRNodeT, ExternKernel.require_exact_strides(x, dense_strides))
     return x
 
 

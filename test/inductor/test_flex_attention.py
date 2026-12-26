@@ -2518,71 +2518,39 @@ class TestFlexAttention(InductorTestCase):
     @skip_on_cpu
     @skip_on_mps  # uses Triton max_autotune
     @patch.object(torch._inductor.config, "max_autotune", True)
-    @common_utils.parametrize("layout", ["head_sliced", "padded_outer"])
-    def test_block_mask_non_contiguous_strides_max_autotune(self, device, layout):
+    def test_block_mask_non_contiguous_strides_max_autotune(self, device):
         # Autotuning benchmarks the templates, which compile in the block mask's
-        # real strides, on fake block mask tensors. Out-of-bounds reads of a
-        # dense fake need not fault, so check the fakes' layout directly.
-        from torch._inductor.kernel.flex import common, flex_attention as flex_mod
-
-        bm = self._restrided_block_mask(device, H, layout)
-        fakes = []
-
-        def record_indices_fake(x):
-            fakes.append(common.create_indices_fake(x))
-            return fakes[-1]
-
-        with mock.patch.object(
-            flex_mod, "create_indices_fake", side_effect=record_indices_fake
-        ):
-            self.run_test(_identity, torch.float16, device, block_mask=bm)
-
-        # Forward: kv and full_kv indices; backward adds q and full_q indices.
-        real = [bm.kv_indices, bm.full_kv_indices, bm.q_indices, bm.full_q_indices]
-        self.assertGreaterEqual(len(fakes), len(real))
-        for fake in fakes:
-            self.assertIn(fake.stride(), [t.stride() for t in real])
-            expected = torch.arange(fake.size(-1), device=device, dtype=fake.dtype)
-            self.assertEqual(fake, expected.expand(fake.shape))
-
-    @supported_platform
-    @skip_on_cpu
-    @skip_on_mps  # uses Triton max_autotune
-    @patch.object(torch._inductor.config, "max_autotune", True)
-    def test_block_mask_sliced_in_graph_max_autotune(self, device):
-        # Slicing the block mask inside the compiled region gives the kernels
-        # views with a storage offset, which Triton templates add to the base
-        # pointer themselves; the autotune fakes must hold their values there.
+        # real strides and offset, on fake block mask tensors. Out-of-bounds
+        # reads of a wrong fake need not fault, so check the fakes directly.
+        # A head-sliced mask, sliced again by batch inside the compiled region,
+        # covers both non-dense strides and a non-zero view offset.
         from torch._inductor.kernel.flex import common, flex_attention as flex_mod
         from torch._inductor.virtualized import V
 
-        bm = create_block_mask(_causal_mask, B + 1, 1, S, S, device=device)
+        bm = self._restrided_block_mask(device, H, "head_sliced")
         views = []
 
         def record_indices_fake(x):
+            # Triton fakes are the base buffer; read them through x's layout.
             fake = common.create_indices_fake(x)
             hints = V.graph.sizevars.optimization_hints
             offset = V.graph.sizevars.optimization_hint(x.get_layout().offset)
-            views.append(
-                (
-                    offset,
-                    fake.as_strided(
-                        hints(x.get_size()),
-                        hints(x.get_stride()),
-                        fake.storage_offset() + offset,
-                    ),
-                )
-            )
+            size, stride = hints(x.get_size()), hints(x.get_stride())
+            view = fake.as_strided(size, stride, fake.storage_offset() + offset)
+            views.append((offset, view))
             return fake
 
         def f(q, k, v, bm):
             sliced = bm[1:]
-            sliced.mask_mod = bm.mask_mod  # batch-invariant mask_mod
+            # Local batch b of the slice is batch b + 1 of bm.
+            sliced.mask_mod = lambda b, h, q_idx, kv_idx: bm.mask_mod(
+                b + 1, h, q_idx, kv_idx
+            )
             return flex_attention(q, k, v, block_mask=sliced)
 
         q, k, v = (
             torch.randn(
-                B, H, S, D, device=device, dtype=torch.float16, requires_grad=True
+                B - 1, H, S, D, device=device, dtype=torch.float16, requires_grad=True
             )
             for _ in range(3)
         )
@@ -2600,8 +2568,18 @@ class TestFlexAttention(InductorTestCase):
         for grad, ref_grad in zip((q.grad, k.grad, v.grad), ref_grads):
             self.assertEqual(grad, ref_grad, atol=2e-2, rtol=2e-2)
 
+        # Forward: kv and full_kv indices; backward adds q and full_q indices.
+        sliced = bm[1:]
+        real = [
+            sliced.kv_indices,
+            sliced.full_kv_indices,
+            sliced.q_indices,
+            sliced.full_q_indices,
+        ]
+        self.assertGreaterEqual(len(views), len(real))
         self.assertTrue(any(offset > 0 for offset, _ in views))
         for _, view in views:
+            self.assertIn(view.stride(), [t.stride() for t in real])
             expected = torch.arange(view.size(-1), device=device, dtype=view.dtype)
             self.assertEqual(view, expected.expand(view.shape))
 
