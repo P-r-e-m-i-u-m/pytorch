@@ -1502,6 +1502,30 @@ class _ROCmFABackend:
 # `member: type`
 class ConvBackend(Enum): ...  # type: ignore[misc]
 
+# Defined in torch/csrc/Module.cpp
+class _ConvBackend:
+    CudaDepthwise2d: _ConvBackend
+    CudaDepthwise3d: _ConvBackend
+    Cudnn: _ConvBackend
+    CudnnTranspose: _ConvBackend
+    Empty: _ConvBackend
+    Miopen: _ConvBackend
+    MiopenDepthwise: _ConvBackend
+    MiopenTranspose: _ConvBackend
+    Mkldnn: _ConvBackend
+    MkldnnEmpty: _ConvBackend
+    NnpackSpatial: _ConvBackend
+    Overrideable: _ConvBackend
+    Slow2d: _ConvBackend
+    Slow3d: _ConvBackend
+    SlowDilated2d: _ConvBackend
+    SlowDilated3d: _ConvBackend
+    SlowTranspose2d: _ConvBackend
+    SlowTranspose3d: _ConvBackend
+    Winograd3x3Depthwise: _ConvBackend
+    Xnnpack2d: _ConvBackend
+    Mps: _ConvBackend
+
 class Tag(Enum):
     ${tag_attributes}
 

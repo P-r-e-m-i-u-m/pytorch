@@ -4141,6 +4141,42 @@ def triton_poi_fused_add_reflection_pad2d_0(in_ptr0, in_ptr1, out_ptr0, xnumel, 
             exact_stride=True,
         )
 
+    @unittest.skipUnless(HAS_GPU, "requires GPU")
+    @config.patch(force_layout_optimization=True)
+    def test_conv2d_backward_1x1_spatial_input_grad_weight_stride(self):
+        # A [N, C, 1, 1] input is both contiguous and channels_last. Layout
+        # optimization makes the weight channels_last for grad_input, which
+        # made fake convolution_backward predict a channels_last grad_weight,
+        # while cuDNN derives the grad_weight layout from the input alone and
+        # returns it contiguous, failing the generated assert_size_stride.
+        def conv(x, w):
+            return F.conv2d(x, w, padding=1)
+
+        def conv_transpose(x, w):
+            return F.conv_transpose2d(x, w)
+
+        for fn in (conv, conv_transpose):
+            with self.subTest(fn=fn.__name__):
+                torch.manual_seed(0)
+                x0 = torch.randn(8, 64, 1, 1, device=self.device, requires_grad=True)
+                w0 = torch.randn(64, 64, 3, 3, device=self.device, requires_grad=True)
+                ref_grads = torch.autograd.grad(fn(x0, w0).sum(), (x0, w0))
+
+                x1 = x0.detach().clone().requires_grad_(True)
+                w1 = w0.detach().clone().requires_grad_(True)
+                torch._dynamo.reset()
+                out = torch.compile(fn, backend="inductor")(x1, w1)
+                compiled_grads = torch.autograd.grad(out.sum(), (x1, w1))
+
+                self.assertEqual(compiled_grads[0], ref_grads[0], atol=1e-4, rtol=1e-4)
+                self.assertEqual(
+                    compiled_grads[1],
+                    ref_grads[1],
+                    atol=1e-4,
+                    rtol=1e-4,
+                    exact_stride=True,
+                )
+
 
 if __name__ == "__main__":
     from torch._inductor.test_case import run_tests

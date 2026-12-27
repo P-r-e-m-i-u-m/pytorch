@@ -2559,6 +2559,7 @@ def conv(
             has_guarding_hint(s) for s in weight.shape
         )
 
+        grad_weight_mem_fmt = None
         if not all_hinted:
             # TODO: We can make this a little more faithful with best effort
             # channels last detection (but only if it's statically obvious!)
@@ -2598,6 +2599,27 @@ def conv(
             mem_fmt = torch._C._conv_determine_backend_memory_format(
                 input_, weight, conv_backend
             )
+            grad_weight_mem_fmt = mem_fmt
+            if (
+                func is aten.convolution_backward.default
+                and mem_fmt != torch.contiguous_format
+                and conv_backend
+                in (
+                    torch._C._ConvBackend.Cudnn,
+                    torch._C._ConvBackend.CudnnTranspose,
+                    torch._C._ConvBackend.Miopen,
+                    torch._C._ConvBackend.MiopenDepthwise,
+                    torch._C._ConvBackend.MiopenTranspose,
+                )
+            ):
+                # cuDNN/MIOpen derive grad_weight's layout from
+                # input.contiguous(mem_fmt) alone. That differs from mem_fmt
+                # when the input is ambiguous (e.g. [N, C, 1, 1] is both
+                # contiguous and channels_last, so .contiguous() keeps its
+                # strides) and only the weight is channels_last.
+                grad_weight_mem_fmt = utils.suggest_memory_format(
+                    input_.contiguous(memory_format=mem_fmt)
+                )
 
     def convert(
         t: torch.Tensor | None, mem_fmt: torch.memory_format | None
@@ -2626,7 +2648,7 @@ def conv(
         else:
             return (
                 convert(out[0], mem_fmt),
-                convert(out[1], mem_fmt),
+                convert(out[1], grad_weight_mem_fmt),
                 convert(out[2], None),
             )
 
