@@ -1810,6 +1810,51 @@ class DecompOneOffTests(TestCase):
         res = torch._decomp.decompositions.threshold_backward(grad, input_tensor, 1)
         self.assertEqual(ref.dtype, res.dtype)
 
+        grad = torch.randn(4, device=device, dtype=torch.bfloat16)
+        input_tensor = torch.randn(4, device=device)
+        ref = torch.ops.aten.threshold_backward(grad, input_tensor, 0.3)
+        res = torch._decomp.decompositions.threshold_backward(grad, input_tensor, 0.3)
+        self.assertEqual(ref.dtype, res.dtype)
+
+    @onlyNativeDeviceTypes
+    @skipIfCrossRef
+    def test_threshold_backward_comparison_dtype(self, device):
+        threshold_backward = torch._decomp.decompositions.threshold_backward
+
+        # Eager compares in the common dtype (float64 here), where fp32(0.3) > 0.3.
+        grad = torch.ones(2, device=device, dtype=torch.float64)
+        input_tensor = torch.tensor([0.3, 0.25], device=device, dtype=torch.float32)
+        ref = torch.ops.aten.threshold_backward(grad, input_tensor, 0.3)
+        res = threshold_backward(grad, input_tensor, 0.3)
+        self.assertEqual(ref, res, atol=0, rtol=0)
+
+        # bf16 rounds 0.3 up to 0.30078125, so bf16(0.3) == 0.30078125 > 0.3.
+        grad = torch.ones(2, device=device, dtype=torch.bfloat16)
+        input_tensor = torch.tensor([0.3, 0.25], device=device, dtype=torch.bfloat16)
+        for threshold in (0.3, 0.30078125, 0):
+            ref = torch.ops.aten.threshold_backward(grad, input_tensor, threshold)
+            res = threshold_backward(grad, input_tensor, threshold)
+            self.assertEqual(ref, res, atol=0, rtol=0)
+
+        # Only a threshold that rounds in bf16/fp16 needs the fp32 upcast.
+        from torch.fx.experimental.proxy_tensor import make_fx
+
+        for dtype, threshold, upcast in (
+            (torch.bfloat16, 0, False),
+            (torch.bfloat16, 0.5, False),
+            (torch.bfloat16, 0.3, True),
+            (torch.float16, 0, False),
+            (torch.float16, 0.3, True),
+            (torch.float16, 1e5, True),
+        ):
+            x = torch.randn(4, device=device, dtype=dtype)
+            gm = make_fx(lambda g, s: threshold_backward(g, s, threshold))(x, x)
+            self.assertEqual(
+                torch.ops.aten._to_copy.default in (n.target for n in gm.graph.nodes),
+                upcast,
+                msg=f"{dtype} threshold={threshold}",
+            )
+
     @onlyNativeDeviceTypes
     @skipIfCrossRef
     def test_weight_norm_interface(self, device):
