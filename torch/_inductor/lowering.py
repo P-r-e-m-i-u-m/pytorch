@@ -860,32 +860,6 @@ def _has_lowp_pointwise_barrier(node: torch.fx.Node | None) -> bool:
     )
 
 
-_EXACT_COMPARE_TARGETS = (
-    aten.eq.Tensor,
-    aten.eq.Scalar,
-    aten.ne.Tensor,
-    aten.ne.Scalar,
-)
-
-
-def _has_exact_compare_use(node: torch.fx.Node | None) -> bool:
-    """Whether a low-precision pointwise result is compared with ``==``/``!=``.
-
-    The backward of value-selecting reductions (``amax``, ``amin``, ...) routes
-    gradients with an exact equality mask against the reduced value.  The
-    forward saves that value in the reduction dtype, so the backward must see
-    the compared operand rounded to the same dtype, as eager does.  Otherwise a
-    fused fp32 intermediate never equals the rounded value, the match count is
-    zero and the gradient becomes ``0 / 0``.
-    """
-    if node is None:
-        return False
-    return any(
-        user.op == "call_function" and user.target in _EXACT_COMPARE_TARGETS
-        for user in node.users
-    )
-
-
 def emulate_lowp_output_cast(x: TensorBox) -> TensorBox:
     """Round a low-precision value in registers without materializing it.
 
@@ -926,6 +900,7 @@ def make_pointwise(
     round_scalars_to_tensor_dtype: bool = False,
     force_output_cast: bool = False,
     preserve_scalar_precision: bool = False,
+    round_lowp_inputs: bool = False,
 ) -> Callable[..., TensorBox | _T]:
     """Wraps a pointwise fn and returns a function representing the pointwise in
     the define-by-run IR.
@@ -939,6 +914,9 @@ def make_pointwise(
     Emulation uses FP32 scalars; otherwise they use the backend compute dtype.
     Tensor constants retain input casts. Generic alpha scaling is not routed
     through the FP32 scalar bypass.
+
+    round_lowp_inputs rounds bf16/fp16 tensor operands to their dtype before fn,
+    for ops such as comparisons where eager must be matched bit for bit.
     """
 
     def inner(*inputs: Any, alpha=None) -> TensorBox | _T:  # noqa: docstring_linter
@@ -1023,18 +1001,18 @@ def make_pointwise(
             and dtype in low_pr_fp
             and _has_saved_lowp_output_use(current_node)
         )
-        truncate_exact_compare = (
-            config.emulate_precision_casts_on_saved_tensors
-            and not emulate_precision_casts
-            and dtype in low_pr_fp
-            and _has_exact_compare_use(current_node)
-        )
         emulate_output_cast = (
-            emulate_precision_casts
-            or truncate_saved_output
-            or truncate_exact_compare
-            or force_output_cast
+            emulate_precision_casts or truncate_saved_output or force_output_cast
         ) and dtype in low_pr_fp
+        # A fused bf16/fp16 operand is still fp32 here.  Python scalars are left
+        # alone, since eager does not round them to the tensor's dtype.
+        rounded_inputs = {
+            index
+            for index, inp in enumerate(original_inputs)
+            if round_lowp_inputs
+            and config.emulate_precision_casts_on_saved_tensors
+            and not isinstance(inp, (int, float, sympy.Basic))
+        }
 
         def inner_fn(index):
             if len(index) != len(ranges):
@@ -1063,7 +1041,9 @@ def make_pointwise(
                             out = ops.constant(scalar, torch.float32)
                     else:
                         out = load(index)
-                        if emulate_precision_casts and inp_dtype in low_pr_fp:
+                        if (
+                            emulate_precision_casts or inp_index in rounded_inputs
+                        ) and inp_dtype in low_pr_fp:
                             downcast = ops.to_dtype(
                                 out, inp_dtype, use_compute_types=False
                             )
@@ -1404,6 +1384,7 @@ def register_pointwise(
     triton_fallback=None,
     round_scalars_to_tensor_dtype=False,
     preserve_scalar_precision=False,
+    round_lowp_inputs=False,
 ):
     """A pointwise function that maps ops.{name} to inputs"""
     name = name or aten_fn.__name__
@@ -1426,6 +1407,7 @@ def register_pointwise(
         triton_fallback=triton_fallback,
         round_scalars_to_tensor_dtype=round_scalars_to_tensor_dtype,
         preserve_scalar_precision=preserve_scalar_precision,
+        round_lowp_inputs=round_lowp_inputs,
     )
     fn = register_lowering(
         aten_fn,
@@ -9463,12 +9445,17 @@ def signbit(x):
 
 register_lowering(aten._neg_view)(neg)
 
-register_pointwise(aten.le, override_return_dtype=torch.bool)
-register_pointwise(aten.lt, override_return_dtype=torch.bool)
-register_pointwise(aten.ge, override_return_dtype=torch.bool)
-gt = register_pointwise(aten.gt, override_return_dtype=torch.bool)
-register_pointwise(aten.eq, override_return_dtype=torch.bool)
-register_pointwise(aten.ne, override_return_dtype=torch.bool)
+# A backward compares a recomputed value with a saved one, e.g. to route the
+# gradient of amax or clamp, so bf16/fp16 operands are rounded as eager has them.
+register_compare = functools.partial(
+    register_pointwise, override_return_dtype=torch.bool, round_lowp_inputs=True
+)
+register_compare(aten.le)
+register_compare(aten.lt)
+register_compare(aten.ge)
+gt = register_compare(aten.gt)
+register_compare(aten.eq)
+register_compare(aten.ne)
 
 register_pointwise_numeric(aten.cosh)
 register_pointwise_numeric(aten.sinh)
