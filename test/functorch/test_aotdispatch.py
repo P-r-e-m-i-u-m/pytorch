@@ -10043,6 +10043,251 @@ def forward(self, primals_1, tangents_1):
                     replaced.meta.get("saved_tensor_with_no_vc_check", False)
                 )
 
+    def test_categorize_saved_tensors_dynamic_idx_and_real_tensors(self):
+        import torch.fx as fx
+        from torch._functorch._aot_autograd.graph_compile import (
+            _categorize_saved_tensors_for_backward,
+        )
+        from torch._functorch._aot_autograd.schemas import (
+            InputAliasInfo,
+            ViewAndMutationMeta,
+        )
+        from torch._library.fake_class_registry import FakeScriptObject
+        from torch._subclasses.fake_tensor import FakeTensorMode
+        from torch.fx.experimental.symbolic_shapes import ShapeEnv
+
+        shape_env = ShapeEnv()
+        fake_mode = FakeTensorMode(shape_env=shape_env)
+        with fake_mode:
+            s0 = shape_env.create_unbacked_symint()
+            dyn_t = torch.empty((s0, 4))
+
+        fw_g = fx.Graph()
+        x = fw_g.placeholder("x")
+        x.meta["val"] = dyn_t
+        opq = fw_g.placeholder("opq")
+        opq.meta["val"] = FakeScriptObject(object(), "dummy_opaque", None)
+        real_n = fw_g.call_function(torch.ops.aten.ones.default, ([2, 2],))
+        real_n.meta["val"] = torch.ones(2, 2)
+        none_val_n = fw_g.call_function(torch.ops.aten.zeros.default, ([2, 2],))
+        none_val_n.meta["val"] = None
+        # Partitioner order: saved tensors before opaque objects.
+        fw_g.output((real_n, x, none_val_n, opq))
+        fw_mod = fx.GraphModule({}, fw_g)
+
+        bw_g = fx.Graph()
+        bw_g.output(())
+        bw_mod = fx.GraphModule({}, bw_g)
+
+        plain_inp = InputAliasInfo(
+            is_leaf=True,
+            mutates_data=False,
+            mutates_metadata=False,
+            mutations_hidden_from_autograd=True,
+            mutations_under_no_grad_or_inference_mode=False,
+            mutation_inductor_storage_resize=False,
+            mutation_is_shallow_copy_data=False,
+            mutates_storage_metadata=False,
+            requires_grad=False,
+            keep_input_mutations=True,
+        )
+        meta = ViewAndMutationMeta(
+            input_info=[plain_inp, plain_inp],
+            output_info=[],
+            num_intermediate_bases=0,
+            keep_input_mutations=True,
+            traced_tangents=[],
+            traced_tangents_descs=[],
+            subclass_inp_meta=[],
+            subclass_fw_graph_out_meta=[],
+            subclass_tangent_meta=[],
+        )
+        num_saved, num_syms = _categorize_saved_tensors_for_backward(
+            fw_mod, bw_mod, meta, meta, num_inner_fwd_outputs=0
+        )
+        self.assertEqual(num_saved, 4)
+        self.assertEqual(num_syms, 0)
+        self.assertEqual(meta.num_opaque_objects_saved_for_bw, 1)
+        self.assertEqual(meta.saved_tensor_is_graph_input, [False, True, False])
+        # x is at saved-tensor index 1 (real_n at 0, none_val_n at 2, opq excluded).
+        self.assertEqual(meta.dynamic_saved_tensors_idxs, {1: {0}})
+
+    def test_unlift_tokens_trims_desc_and_output_stack_traces(self):
+        import torch.fx as fx
+        from torch._functorch._aot_autograd.descriptors import (
+            ForwardTokenAOTOutput,
+            PlainAOTOutput,
+        )
+        from torch._functorch._aot_autograd.schemas import (
+            AOTConfig,
+            ViewAndMutationMeta,
+        )
+        from torch._functorch._aot_autograd.utils import unlift_tokens
+
+        fw_g = fx.Graph()
+        tok = fw_g.placeholder("token")
+        x = fw_g.placeholder("x")
+        eff = fw_g.call_function(
+            torch.ops.higher_order.with_effects,
+            (tok, torch.ops.aten.add.Tensor, x, x),
+        )
+        out_tok = fw_g.call_function(operator.getitem, (eff, 0))
+        out_val = fw_g.call_function(operator.getitem, (eff, 1))
+        out_n = fw_g.output((out_tok, out_val))
+        out_n.meta["desc"] = [ForwardTokenAOTOutput(0), PlainAOTOutput(0)]
+        out_n.meta["output_stack_traces"] = ["tok_trace", "val_trace"]
+        fw_mod = fx.GraphModule({}, fw_g)
+
+        meta = ViewAndMutationMeta(
+            input_info=[],
+            output_info=[],
+            num_intermediate_bases=0,
+            keep_input_mutations=True,
+            traced_tangents=[],
+            traced_tangents_descs=[],
+            subclass_inp_meta=[],
+            subclass_fw_graph_out_meta=[],
+            subclass_tangent_meta=[],
+            tokens={object(): None},
+        )
+        aot_config = AOTConfig(
+            fw_compiler=lambda gm, _: gm,
+            bw_compiler=lambda gm, _: gm,
+            partition_fn=lambda gm, _: (gm, gm),
+            decompositions={},
+            num_params_buffers=0,
+            aot_id=0,
+            keep_inference_input_mutations=True,
+        )
+        unlift_tokens(fw_mod, meta, aot_config, bw_module=None, inner_meta=meta)
+        out_n = next(iter(fw_mod.graph.find_nodes(op="output")))
+        self.assertEqual(len(out_n.args[0]), 1)
+        self.assertEqual(out_n.meta["desc"], [PlainAOTOutput(0)])
+        self.assertEqual(out_n.meta["output_stack_traces"], ["val_trace"])
+
+    def test_non_strict_export_buffer_assignment_syncs_metadata(self):
+        from torch._functorch._aot_autograd import graph_compile
+        from torch._functorch._aot_autograd.descriptors import (
+            InputMutationAOTOutput,
+            PlainAOTOutput,
+        )
+        from torch._functorch.aot_autograd import aot_export_module
+
+        class M(torch.nn.Module):
+            def __init__(self) -> None:
+                super().__init__()
+                self.register_buffer("buf", torch.zeros(2, 2))
+
+            def forward(self, x):
+                self.buf = self.buf + x
+                return (x + 1,)
+
+        class Wrapper(torch.nn.Module):
+            def __init__(self, mod) -> None:
+                super().__init__()
+                self._export_root = mod
+
+            def forward(self, *args):
+                return self._export_root(*args)
+
+        captured: list[tuple] = []
+        orig = graph_compile.aot_dispatch_base_graph
+
+        def spy(*args, **kwargs):
+            res = orig(*args, **kwargs)
+            captured.append((res[0], kwargs["fw_metadata"]))
+            return res
+
+        root = M()
+        with patch.object(graph_compile, "aot_dispatch_base_graph", spy):
+            aot_export_module(
+                Wrapper(root),
+                (torch.randn(2, 2),),
+                trace_joint=False,
+                pre_dispatch=False,
+            )
+
+        self.assertEqual(len(captured), 1)
+        fw_mod, fw_metadata = captured[0]
+        self.assertEqual(fw_metadata.mutated_inp_runtime_indices, [0])
+        self.assertEqual(fw_metadata.num_mutated_inp_runtime_indices, 1)
+        self.assertEqual(fw_metadata.num_forward_returns, 2)
+        self.assertEqual(fw_metadata.num_forward, 2)
+        out_n = next(iter(fw_mod.graph.find_nodes(op="output")))
+        self.assertEqual(len(out_n.args[0]), fw_metadata.num_forward)
+        self.assertEqual(len(out_n.meta["desc"]), 2)
+        self.assertIsInstance(out_n.meta["desc"][0], InputMutationAOTOutput)
+        self.assertIsInstance(out_n.meta["desc"][1], PlainAOTOutput)
+
+    def test_inline_saved_tensors_hooks_preserves_desc_for_lowp_emulation(self):
+        from torch._functorch._aot_autograd.descriptors import (
+            PlainAOTOutput,
+            SavedForBackwardsAOTOutput,
+        )
+        from torch._functorch.aot_autograd import aot_function
+        from torch._inductor.lowering import _has_saved_lowp_output_use
+
+        seen_fw_mods: list[torch.fx.GraphModule] = []
+
+        def spy_fw_compiler(gm, example_inputs):
+            seen_fw_mods.append(gm)
+            return gm
+
+        def fn(x):
+            y = torch.sin(x)
+            z = torch.cos(y)
+            return z * y
+
+        def pack(t):
+            return t * 2.0
+
+        def unpack(t):
+            return t * 0.5
+
+        pack_gm, unpack_gm = saved_tensors_hooks_to_gm(
+            pack, unpack, "pack_lowp", "unpack_lowp"
+        )
+        x = torch.randn(4, 4, dtype=torch.bfloat16, requires_grad=True)
+        with (
+            functorch_config.patch(saved_tensors_hooks_filtering_mode="donated"),
+            torch.autograd.graph.saved_tensors_hooks(pack_gm, unpack_gm),
+        ):
+            compiled = aot_function(fn, spy_fw_compiler, bw_compiler=lambda gm, _: gm)
+            out = compiled(x)
+            out.sum().backward()
+
+        self.assertEqual(len(seen_fw_mods), 1)
+        fw_mod = seen_fw_mods[0]
+        # Verify the pack hook was actually inlined into the forward graph.
+        self.assertTrue(
+            any(
+                n.target is torch.ops.aten.mul.Tensor and 2.0 in n.args
+                for n in fw_mod.graph.nodes
+            )
+        )
+        fw_out = next(iter(fw_mod.graph.find_nodes(op="output")))
+        self.assertIn("desc", fw_out.meta)
+        self.assertEqual(len(fw_out.meta["desc"]), len(fw_out.args[0]))
+        self.assertIsInstance(fw_out.meta["desc"][0], PlainAOTOutput)
+        self.assertTrue(
+            all(
+                isinstance(d, SavedForBackwardsAOTOutput)
+                for d in fw_out.meta["desc"][1:]
+            )
+        )
+        self.assertIn("output_stack_traces", fw_out.meta)
+        self.assertEqual(len(fw_out.meta["output_stack_traces"]), len(fw_out.args[0]))
+        # Unpacked bf16 saved tensor with a forward consumer still triggers
+        # Inductor's low-precision saved-output check.
+        saved_nodes = fw_out.args[0][1:]
+        self.assertTrue(
+            any(
+                _has_saved_lowp_output_use(n)
+                for n in saved_nodes
+                if isinstance(n, torch.fx.Node)
+            )
+        )
+
     def test_size_of_device_valued_node(self):
         """_size_of should treat a device-valued node as zero bytes, not raise.
 
